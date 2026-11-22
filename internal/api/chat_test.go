@@ -1,0 +1,230 @@
+package api_test
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/4shlyn/llm-inference-gateway/internal/api"
+	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+)
+
+func TestChatAcceptsValidRequest(t *testing.T) {
+	t.Parallel()
+
+	handler := newTestHandler(t, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"response-id",
+				"finish_reason":"COMPLETE",
+				"message":{"role":"assistant","content":[{"type":"text","text":"Hi there"}]},
+				"usage":{"tokens":{"input_tokens":8,"output_tokens":3}}
+			}`)),
+		}, nil
+	}))
+
+	requestBody := `{
+		"model": "example-model",
+		"messages": [{"role": "user", "content": "Hello"}]
+	}`
+	response := sendChatRequest(t, handler, requestBody)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusOK)
+	}
+
+	var body api.ChatResponse
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.ID != "response-id" {
+		t.Errorf("ID = %q, want %q", body.ID, "response-id")
+	}
+	if body.Message.Role != "assistant" || body.Message.Content != "Hi there" {
+		t.Errorf("message = %#v, want an assistant message containing Hi there", body.Message)
+	}
+	if body.Usage.InputTokens != 8 || body.Usage.OutputTokens != 3 {
+		t.Errorf("usage = %#v, want 8 input and 3 output tokens", body.Usage)
+	}
+}
+
+func TestChatRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{
+			name:      "malformed JSON",
+			body:      `{"model":`,
+			wantError: "request body must contain valid JSON",
+		},
+		{
+			name:      "unknown field",
+			body:      `{"model":"example-model","messages":[],"prompt":"Hello"}`,
+			wantError: "request body must contain valid JSON",
+		},
+		{
+			name:      "multiple JSON objects",
+			body:      `{"model":"example-model","messages":[]} {}`,
+			wantError: "request body must contain one JSON object",
+		},
+		{
+			name:      "missing model",
+			body:      `{"messages":[{"role":"user","content":"Hello"}]}`,
+			wantError: "model is required",
+		},
+		{
+			name:      "empty messages",
+			body:      `{"model":"example-model","messages":[]}`,
+			wantError: "messages must contain at least one message",
+		},
+		{
+			name:      "invalid role",
+			body:      `{"model":"example-model","messages":[{"role":"robot","content":"Hello"}]}`,
+			wantError: "messages[0].role must be system, user, or assistant",
+		},
+		{
+			name:      "empty content",
+			body:      `{"model":"example-model","messages":[{"role":"user","content":"  "}]}`,
+			wantError: "messages[0].content is required",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			response := sendChatRequest(t, newTestHandler(t, nil), test.body)
+
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("status code = %d, want %d", response.Code, http.StatusBadRequest)
+			}
+			assertJSONError(t, response, test.wantError)
+		})
+	}
+}
+
+func TestChatRejectsOtherMethods(t *testing.T) {
+	t.Parallel()
+
+	request := httptest.NewRequest(http.MethodGet, "/v1/chat", nil)
+	response := httptest.NewRecorder()
+
+	newTestHandler(t, nil).ServeHTTP(response, request)
+
+	if response.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestChatRequiresJSONContentType(t *testing.T) {
+	t.Parallel()
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat", strings.NewReader(`{}`))
+	request.Header.Set("Content-Type", "text/plain")
+	response := httptest.NewRecorder()
+
+	newTestHandler(t, nil).ServeHTTP(response, request)
+
+	if response.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusUnsupportedMediaType)
+	}
+	assertJSONError(t, response, "Content-Type must be application/json")
+}
+
+func TestChatRejectsLargeRequest(t *testing.T) {
+	t.Parallel()
+
+	body := `{"model":"example-model","messages":[{"role":"user","content":"` +
+		strings.Repeat("a", (1<<20)+1) + `"}]}`
+	response := sendChatRequest(t, newTestHandler(t, nil), body)
+
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusRequestEntityTooLarge)
+	}
+	assertJSONError(t, response, "request body is too large")
+}
+
+func TestChatMapsProviderRateLimit(t *testing.T) {
+	t.Parallel()
+
+	handler := newTestHandler(t, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"message":"rate limit exceeded"}`)),
+		}, nil
+	}))
+	response := sendChatRequest(t, handler, `{
+		"model":"example-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`)
+
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	assertJSONError(t, response, "inference provider is temporarily unavailable")
+}
+
+func sendChatRequest(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+
+	handler.ServeHTTP(response, request)
+
+	return response
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func newTestHandler(t *testing.T, transport http.RoundTripper) http.Handler {
+	t.Helper()
+
+	if transport == nil {
+		transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			t.Error("unexpected request to inference provider")
+			return nil, errors.New("unexpected request to inference provider")
+		})
+	}
+
+	client, err := cohere.NewClient("test-api-key", &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatalf("create Cohere client: %v", err)
+	}
+
+	return api.NewHandler(client)
+}
+
+func assertJSONError(t *testing.T, response *httptest.ResponseRecorder, want string) {
+	t.Helper()
+
+	if got := response.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("Content-Type = %q, want %q", got, "application/json")
+	}
+
+	var body struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if body.Error != want {
+		t.Errorf("error = %q, want %q", body.Error, want)
+	}
+}

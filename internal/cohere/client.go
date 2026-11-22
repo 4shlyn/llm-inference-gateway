@@ -1,0 +1,126 @@
+package cohere
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+const (
+	defaultBaseURL   = "https://api.cohere.com"
+	maxResponseBytes = 2 << 20
+)
+
+type Client struct {
+	apiKey     string
+	baseURL    string
+	httpClient *http.Client
+}
+
+type APIError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("cohere API returned status %d: %s", e.StatusCode, e.Message)
+}
+
+func NewClient(apiKey string, httpClient *http.Client) (*Client, error) {
+	return newClient(apiKey, defaultBaseURL, httpClient)
+}
+
+func newClient(apiKey, baseURL string, httpClient *http.Client) (*Client, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, errors.New("Cohere API key is required")
+	}
+	if httpClient == nil {
+		return nil, errors.New("HTTP client is required")
+	}
+
+	parsedBaseURL, err := url.ParseRequestURI(baseURL)
+	if err != nil || parsedBaseURL.Scheme == "" || parsedBaseURL.Host == "" {
+		return nil, errors.New("Cohere base URL is invalid")
+	}
+
+	return &Client{
+		apiKey:     strings.TrimSpace(apiKey),
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		httpClient: httpClient,
+	}, nil
+}
+
+func (c *Client) Chat(ctx context.Context, request ChatRequest) (ChatResponse, error) {
+	payload := struct {
+		ChatRequest
+		Stream bool `json:"stream"`
+	}{
+		ChatRequest: request,
+		Stream:      false,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("encode Cohere chat request: %w", err)
+	}
+
+	httpRequest, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/v2/chat",
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("create Cohere chat request: %w", err)
+	}
+
+	httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	httpRequest.Header.Set("Accept", "application/json")
+	httpRequest.Header.Set("X-Client-Name", "llm-inference-gateway")
+
+	httpResponse, err := c.httpClient.Do(httpRequest)
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("send Cohere chat request: %w", err)
+	}
+	defer httpResponse.Body.Close()
+
+	responseBody, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxResponseBytes+1))
+	if err != nil {
+		return ChatResponse{}, fmt.Errorf("read Cohere chat response: %w", err)
+	}
+	if len(responseBody) > maxResponseBytes {
+		return ChatResponse{}, errors.New("Cohere chat response is too large")
+	}
+
+	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
+		return ChatResponse{}, decodeAPIError(httpResponse.StatusCode, responseBody)
+	}
+
+	var response ChatResponse
+	if err := json.Unmarshal(responseBody, &response); err != nil {
+		return ChatResponse{}, fmt.Errorf("decode Cohere chat response: %w", err)
+	}
+
+	return response, nil
+}
+
+func decodeAPIError(statusCode int, body []byte) error {
+	var response struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil || strings.TrimSpace(response.Message) == "" {
+		response.Message = http.StatusText(statusCode)
+	}
+
+	return &APIError{
+		StatusCode: statusCode,
+		Message:    response.Message,
+	}
+}

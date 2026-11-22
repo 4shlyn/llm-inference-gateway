@@ -1,0 +1,170 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+
+	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+)
+
+const maxChatRequestBytes = 1 << 20
+
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type ChatRequest struct {
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+}
+
+type ChatResponse struct {
+	ID           string     `json:"id"`
+	FinishReason string     `json:"finish_reason"`
+	Message      Message    `json:"message"`
+	Usage        TokenUsage `json:"usage"`
+}
+
+type TokenUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+func chat(w http.ResponseWriter, r *http.Request, cohereClient *cohere.Client) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, errorResponse{Error: "Content-Type must be application/json"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxChatRequestBytes)
+
+	var request ChatRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&request); err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "request body is too large"})
+			return
+		}
+
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain valid JSON"})
+		return
+	}
+
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain one JSON object"})
+		return
+	}
+
+	if err := request.validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+
+	cohereRequest := cohere.ChatRequest{
+		Model:    request.Model,
+		Messages: make([]cohere.Message, len(request.Messages)),
+	}
+	for i, message := range request.Messages {
+		cohereRequest.Messages[i] = cohere.Message{
+			Role:    message.Role,
+			Content: message.Content,
+		}
+	}
+
+	cohereResponse, err := cohereClient.Chat(r.Context(), cohereRequest)
+	if err != nil {
+		writeUpstreamError(w, err)
+		return
+	}
+
+	content, err := responseText(cohereResponse.Message.Content)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "inference provider returned an invalid response"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, ChatResponse{
+		ID:           cohereResponse.ID,
+		FinishReason: cohereResponse.FinishReason,
+		Message: Message{
+			Role:    cohereResponse.Message.Role,
+			Content: content,
+		},
+		Usage: TokenUsage{
+			InputTokens:  cohereResponse.Usage.Tokens.InputTokens,
+			OutputTokens: cohereResponse.Usage.Tokens.OutputTokens,
+		},
+	})
+}
+
+func (r ChatRequest) validate() error {
+	if strings.TrimSpace(r.Model) == "" {
+		return errors.New("model is required")
+	}
+
+	if len(r.Messages) == 0 {
+		return errors.New("messages must contain at least one message")
+	}
+
+	for i, message := range r.Messages {
+		switch message.Role {
+		case "system", "user", "assistant":
+		default:
+			return fmt.Errorf("messages[%d].role must be system, user, or assistant", i)
+		}
+
+		if strings.TrimSpace(message.Content) == "" {
+			return fmt.Errorf("messages[%d].content is required", i)
+		}
+	}
+
+	return nil
+}
+
+func responseText(blocks []cohere.ContentBlock) (string, error) {
+	var text strings.Builder
+	for _, block := range blocks {
+		if block.Type == "text" {
+			text.WriteString(block.Text)
+		}
+	}
+
+	if text.Len() == 0 {
+		return "", errors.New("response contains no text")
+	}
+
+	return text.String(), nil
+}
+
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "inference provider timed out"})
+		return
+	}
+
+	var apiError *cohere.APIError
+	if errors.As(err, &apiError) && apiError.StatusCode == http.StatusTooManyRequests {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
+		return
+	}
+
+	writeJSON(w, http.StatusBadGateway, errorResponse{Error: "inference provider request failed"})
+}

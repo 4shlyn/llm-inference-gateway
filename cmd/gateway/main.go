@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
+	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 )
 
 func main() {
@@ -21,12 +22,20 @@ func main() {
 }
 
 func run() error {
+	upstreamHTTPClient := &http.Client{
+		Timeout: 45 * time.Second,
+	}
+	cohereClient, err := cohere.NewClient(os.Getenv("COHERE_API_KEY"), upstreamHTTPClient)
+	if err != nil {
+		return fmt.Errorf("configure Cohere client: %w", err)
+	}
+
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(),
+		Handler:           api.NewHandler(cohereClient),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      50 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
