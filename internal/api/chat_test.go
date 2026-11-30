@@ -7,10 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 )
 
 func TestChatAcceptsValidRequest(t *testing.T) {
@@ -175,6 +178,68 @@ func TestChatMapsProviderRateLimit(t *testing.T) {
 	assertJSONError(t, response, "inference provider is temporarily unavailable")
 }
 
+func TestChatLimitsConcurrentProviderRequests(t *testing.T) {
+	t.Parallel()
+
+	upstreamStarted := make(chan struct{}, 2)
+	releaseUpstream := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseUpstream) })
+	}
+	t.Cleanup(release)
+	handler := newTestHandlerWithConcurrency(t, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		upstreamStarted <- struct{}{}
+		<-releaseUpstream
+
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"response-id",
+				"finish_reason":"COMPLETE",
+				"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]},
+				"usage":{"tokens":{"input_tokens":1,"output_tokens":1}}
+			}`)),
+		}, nil
+	}), 1)
+
+	requestBody := `{
+		"model":"example-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- sendChatRequest(t, handler, requestBody)
+	}()
+	<-upstreamStarted
+
+	secondDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		secondDone <- sendChatRequest(t, handler, requestBody)
+	}()
+
+	select {
+	case <-upstreamStarted:
+		t.Fatal("second provider request started before the first completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	release()
+
+	if response := <-firstDone; response.Code != http.StatusOK {
+		t.Errorf("first status code = %d, want %d", response.Code, http.StatusOK)
+	}
+	select {
+	case <-upstreamStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second provider request did not start after the first completed")
+	}
+	if response := <-secondDone; response.Code != http.StatusOK {
+		t.Errorf("second status code = %d, want %d", response.Code, http.StatusOK)
+	}
+}
+
 func sendChatRequest(t *testing.T, handler http.Handler, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -194,6 +259,14 @@ func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) 
 }
 
 func newTestHandler(t *testing.T, transport http.RoundTripper) http.Handler {
+	return newTestHandlerWithConcurrency(t, transport, 4)
+}
+
+func newTestHandlerWithConcurrency(
+	t *testing.T,
+	transport http.RoundTripper,
+	maxConcurrent int,
+) http.Handler {
 	t.Helper()
 
 	if transport == nil {
@@ -208,7 +281,12 @@ func newTestHandler(t *testing.T, transport http.RoundTripper) http.Handler {
 		t.Fatalf("create Cohere client: %v", err)
 	}
 
-	return api.NewHandler(client)
+	concurrencyLimit, err := limit.NewConcurrency(maxConcurrent)
+	if err != nil {
+		t.Fatalf("create concurrency limiter: %v", err)
+	}
+
+	return api.NewHandler(client, concurrencyLimit)
 }
 
 func assertJSONError(t *testing.T, response *httptest.ResponseRecorder, want string) {

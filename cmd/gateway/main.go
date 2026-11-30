@@ -8,12 +8,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 )
+
+const defaultMaxConcurrentRequests = 8
 
 func main() {
 	if err := run(); err != nil {
@@ -29,10 +33,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
 	}
+	maxConcurrentRequests, err := configuredMaxConcurrentRequests()
+	if err != nil {
+		return err
+	}
+	concurrencyLimit, err := limit.NewConcurrency(maxConcurrentRequests)
+	if err != nil {
+		return fmt.Errorf("configure concurrency limit: %w", err)
+	}
 
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(cohereClient),
+		Handler:           api.NewHandler(cohereClient, concurrencyLimit),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      50 * time.Second,
@@ -70,6 +82,20 @@ func run() error {
 	}
 
 	return nil
+}
+
+func configuredMaxConcurrentRequests() (int, error) {
+	value := os.Getenv("MAX_CONCURRENT_REQUESTS")
+	if value == "" {
+		return defaultMaxConcurrentRequests, nil
+	}
+
+	max, err := strconv.Atoi(value)
+	if err != nil || max < 1 {
+		return 0, errors.New("MAX_CONCURRENT_REQUESTS must be a positive integer")
+	}
+
+	return max, nil
 }
 
 func address() string {

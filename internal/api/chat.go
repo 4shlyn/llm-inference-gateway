@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 )
 
 const maxChatRequestBytes = 1 << 20
@@ -41,7 +42,12 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
-func chat(w http.ResponseWriter, r *http.Request, cohereClient *cohere.Client) {
+func chat(
+	w http.ResponseWriter,
+	r *http.Request,
+	cohereClient *cohere.Client,
+	concurrencyLimit *limit.Concurrency,
+) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		writeJSON(w, http.StatusUnsupportedMediaType, errorResponse{Error: "Content-Type must be application/json"})
@@ -85,6 +91,16 @@ func chat(w http.ResponseWriter, r *http.Request, cohereClient *cohere.Client) {
 			Content: message.Content,
 		}
 	}
+
+	if err := concurrencyLimit.Acquire(r.Context()); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
+		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "request timed out waiting for inference capacity"})
+		return
+	}
+	defer concurrencyLimit.Release()
 
 	cohereResponse, err := cohereClient.Chat(r.Context(), cohereRequest)
 	if err != nil {

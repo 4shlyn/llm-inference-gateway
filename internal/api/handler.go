@@ -5,13 +5,14 @@ import (
 	"net/http"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 )
 
-func NewHandler(cohereClient *cohere.Client) http.Handler {
+func NewHandler(cohereClient *cohere.Client, concurrencyLimit *limit.Concurrency) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health)
 	mux.HandleFunc("POST /v1/chat", func(w http.ResponseWriter, r *http.Request) {
-		chat(w, r, cohereClient)
+		chat(w, r, cohereClient, concurrencyLimit)
 	})
 
 	return mux
