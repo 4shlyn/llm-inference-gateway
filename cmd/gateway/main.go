@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,11 @@ import (
 )
 
 const defaultMaxConcurrentRequests = 8
+
+const (
+	defaultTokenBucketCapacity        = 10_000
+	defaultTokenBucketRefillPerSecond = 1_000.0
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -41,10 +47,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure concurrency limit: %w", err)
 	}
+	tokenBucketCapacity, tokenBucketRefill, err := configuredTokenBucket()
+	if err != nil {
+		return err
+	}
+	tokenBucket, err := limit.NewTokenBucket(tokenBucketCapacity, tokenBucketRefill)
+	if err != nil {
+		return fmt.Errorf("configure token bucket: %w", err)
+	}
 
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(cohereClient, concurrencyLimit),
+		Handler:           api.NewHandler(cohereClient, concurrencyLimit, tokenBucket),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      50 * time.Second,
@@ -96,6 +110,28 @@ func configuredMaxConcurrentRequests() (int, error) {
 	}
 
 	return max, nil
+}
+
+func configuredTokenBucket() (int, float64, error) {
+	capacity := defaultTokenBucketCapacity
+	if value := os.Getenv("TOKEN_BUCKET_CAPACITY"); value != "" {
+		configuredCapacity, err := strconv.Atoi(value)
+		if err != nil || configuredCapacity < 1 {
+			return 0, 0, errors.New("TOKEN_BUCKET_CAPACITY must be a positive integer")
+		}
+		capacity = configuredCapacity
+	}
+
+	refillPerSecond := defaultTokenBucketRefillPerSecond
+	if value := os.Getenv("TOKEN_BUCKET_REFILL_PER_SECOND"); value != "" {
+		configuredRefill, err := strconv.ParseFloat(value, 64)
+		if err != nil || configuredRefill <= 0 || math.IsNaN(configuredRefill) || math.IsInf(configuredRefill, 0) {
+			return 0, 0, errors.New("TOKEN_BUCKET_REFILL_PER_SECOND must be a positive number")
+		}
+		refillPerSecond = configuredRefill
+	}
+
+	return capacity, refillPerSecond, nil
 }
 
 func address() string {

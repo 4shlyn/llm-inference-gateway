@@ -47,6 +47,7 @@ func chat(
 	r *http.Request,
 	cohereClient *cohere.Client,
 	concurrencyLimit *limit.Concurrency,
+	tokenBucket *limit.TokenBucket,
 ) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
@@ -78,6 +79,16 @@ func chat(
 
 	if err := request.validate(); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+
+	if err := tokenBucket.Take(estimatedChatTokens(request)); err != nil {
+		if errors.Is(err, limit.ErrLimitExceeded) {
+			writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "token rate limit exceeded"})
+			return
+		}
+
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "rate limiter rejected request cost"})
 		return
 	}
 

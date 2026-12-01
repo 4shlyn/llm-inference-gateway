@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,6 +179,42 @@ func TestChatMapsProviderRateLimit(t *testing.T) {
 	assertJSONError(t, response, "inference provider is temporarily unavailable")
 }
 
+func TestChatReturns429WhenTokenBudgetIsExhausted(t *testing.T) {
+	t.Parallel()
+
+	var upstreamCalls atomic.Int64
+	handler := newTestHandlerWithLimits(t, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		upstreamCalls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"response-id",
+				"finish_reason":"COMPLETE",
+				"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]},
+				"usage":{"tokens":{"input_tokens":1,"output_tokens":1}}
+			}`)),
+		}, nil
+	}), 4, 9, 0.000001)
+
+	requestBody := `{
+		"model":"example-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`
+	if response := sendChatRequest(t, handler, requestBody); response.Code != http.StatusOK {
+		t.Fatalf("first status code = %d, want %d", response.Code, http.StatusOK)
+	}
+
+	response := sendChatRequest(t, handler, requestBody)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("second status code = %d, want %d", response.Code, http.StatusTooManyRequests)
+	}
+	assertJSONError(t, response, "token rate limit exceeded")
+	if got := upstreamCalls.Load(); got != 1 {
+		t.Errorf("upstream calls = %d, want 1", got)
+	}
+}
+
 func TestChatLimitsConcurrentProviderRequests(t *testing.T) {
 	t.Parallel()
 
@@ -267,6 +304,16 @@ func newTestHandlerWithConcurrency(
 	transport http.RoundTripper,
 	maxConcurrent int,
 ) http.Handler {
+	return newTestHandlerWithLimits(t, transport, maxConcurrent, 1_000_000, 1_000_000)
+}
+
+func newTestHandlerWithLimits(
+	t *testing.T,
+	transport http.RoundTripper,
+	maxConcurrent int,
+	tokenCapacity int,
+	tokenRefillPerSecond float64,
+) http.Handler {
 	t.Helper()
 
 	if transport == nil {
@@ -285,8 +332,12 @@ func newTestHandlerWithConcurrency(
 	if err != nil {
 		t.Fatalf("create concurrency limiter: %v", err)
 	}
+	tokenBucket, err := limit.NewTokenBucket(tokenCapacity, tokenRefillPerSecond)
+	if err != nil {
+		t.Fatalf("create token bucket: %v", err)
+	}
 
-	return api.NewHandler(client, concurrencyLimit)
+	return api.NewHandler(client, concurrencyLimit, tokenBucket)
 }
 
 func assertJSONError(t *testing.T, response *httptest.ResponseRecorder, want string) {
