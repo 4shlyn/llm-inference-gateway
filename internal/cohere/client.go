@@ -21,6 +21,7 @@ type Client struct {
 	apiKey     string
 	baseURL    string
 	httpClient *http.Client
+	retry      retryPolicy
 }
 
 type APIError struct {
@@ -53,6 +54,7 @@ func newClient(apiKey, baseURL string, httpClient *http.Client) (*Client, error)
 		apiKey:     strings.TrimSpace(apiKey),
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		httpClient: httpClient,
+		retry:      defaultRetryPolicy(),
 	}, nil
 }
 
@@ -70,6 +72,25 @@ func (c *Client) Chat(ctx context.Context, request ChatRequest) (ChatResponse, e
 		return ChatResponse{}, fmt.Errorf("encode Cohere chat request: %w", err)
 	}
 
+	for attempt := 1; attempt <= c.retry.maxAttempts; attempt++ {
+		response, err := c.chatOnce(ctx, body)
+		if err == nil {
+			return response, nil
+		}
+		if attempt == c.retry.maxAttempts || !isRetryable(err) {
+			return ChatResponse{}, err
+		}
+
+		delay := c.retry.delay(attempt)
+		if err := c.retry.sleep(ctx, delay); err != nil {
+			return ChatResponse{}, fmt.Errorf("wait before retrying Cohere chat request: %w", err)
+		}
+	}
+
+	return ChatResponse{}, errors.New("Cohere chat retry loop completed without a result")
+}
+
+func (c *Client) chatOnce(ctx context.Context, body []byte) (ChatResponse, error) {
 	httpRequest, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
