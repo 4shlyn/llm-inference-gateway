@@ -181,3 +181,19 @@ func decodeAPIError(statusCode int, body []byte) error {
 		Message:    response.Message,
 	}
 }
+
+// IsAvailabilityFailure reports whether an error indicates Cohere could not
+// serve inference, as opposed to rejecting a permanent client request.
+func IsAvailabilityFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	var apiError *APIError
+	if errors.As(err, &apiError) {
+		return apiError.StatusCode == http.StatusTooManyRequests ||
+			apiError.StatusCode >= http.StatusInternalServerError
+	}
+
+	return true
+}

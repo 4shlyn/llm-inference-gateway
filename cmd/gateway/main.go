@@ -26,6 +26,8 @@ const defaultCohereModels = "command-a-03-2025"
 const (
 	defaultTokenBucketCapacity        = 10_000
 	defaultTokenBucketRefillPerSecond = 1_000.0
+	defaultCircuitBreakerThreshold    = 5
+	defaultCircuitBreakerOpenDuration = 30 * time.Second
 )
 
 func main() {
@@ -42,13 +44,26 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
 	}
+	breakerThreshold, breakerOpenDuration, err := configuredCircuitBreaker()
+	if err != nil {
+		return err
+	}
+	protectedCohere, err := routing.NewCircuitBreaker(
+		cohereClient,
+		breakerThreshold,
+		breakerOpenDuration,
+		cohere.IsAvailabilityFailure,
+	)
+	if err != nil {
+		return fmt.Errorf("configure Cohere circuit breaker: %w", err)
+	}
 	modelNames, err := configuredCohereModels()
 	if err != nil {
 		return err
 	}
 	routes := make(map[string]routing.Provider, len(modelNames))
 	for _, model := range modelNames {
-		routes[model] = cohereClient
+		routes[model] = protectedCohere
 	}
 	modelRouter, err := routing.New(routes)
 	if err != nil {
@@ -111,6 +126,28 @@ func run() error {
 	}
 
 	return nil
+}
+
+func configuredCircuitBreaker() (int, time.Duration, error) {
+	threshold := defaultCircuitBreakerThreshold
+	if value := os.Getenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD"); value != "" {
+		configuredThreshold, err := strconv.Atoi(value)
+		if err != nil || configuredThreshold < 1 {
+			return 0, 0, errors.New("CIRCUIT_BREAKER_FAILURE_THRESHOLD must be a positive integer")
+		}
+		threshold = configuredThreshold
+	}
+
+	openDuration := defaultCircuitBreakerOpenDuration
+	if value := os.Getenv("CIRCUIT_BREAKER_OPEN_DURATION"); value != "" {
+		configuredDuration, err := time.ParseDuration(value)
+		if err != nil || configuredDuration <= 0 {
+			return 0, 0, errors.New("CIRCUIT_BREAKER_OPEN_DURATION must be a positive Go duration")
+		}
+		openDuration = configuredDuration
+	}
+
+	return threshold, openDuration, nil
 }
 
 func configuredCohereModels() ([]string, error) {

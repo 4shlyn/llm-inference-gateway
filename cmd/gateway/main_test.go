@@ -1,6 +1,51 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func TestConfiguredCircuitBreaker(t *testing.T) {
+	tests := []struct {
+		name          string
+		threshold     string
+		openDuration  string
+		wantThreshold int
+		wantDuration  time.Duration
+		wantErr       bool
+	}{
+		{
+			name:          "defaults",
+			wantThreshold: defaultCircuitBreakerThreshold,
+			wantDuration:  defaultCircuitBreakerOpenDuration,
+		},
+		{name: "configured", threshold: "3", openDuration: "45s", wantThreshold: 3, wantDuration: 45 * time.Second},
+		{name: "invalid threshold", threshold: "0", wantErr: true},
+		{name: "invalid duration", openDuration: "soon", wantErr: true},
+		{name: "zero duration", openDuration: "0s", wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", test.threshold)
+			t.Setenv("CIRCUIT_BREAKER_OPEN_DURATION", test.openDuration)
+
+			threshold, duration, err := configuredCircuitBreaker()
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("configuredCircuitBreaker error = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("configuredCircuitBreaker: %v", err)
+			}
+			if threshold != test.wantThreshold || duration != test.wantDuration {
+				t.Errorf("configuration = (%d, %s), want (%d, %s)", threshold, duration, test.wantThreshold, test.wantDuration)
+			}
+		})
+	}
+}
 
 func TestConfiguredCohereModels(t *testing.T) {
 	tests := []struct {

@@ -11,6 +11,7 @@ import (
 
 type ChatService interface {
 	Chat(context.Context, inference.ChatRequest) (inference.ChatResponse, error)
+	SupportsModel(string) bool
 }
 
 func NewHandler(

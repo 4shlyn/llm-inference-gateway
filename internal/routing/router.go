@@ -50,3 +50,8 @@ func (r *Router) Chat(ctx context.Context, request inference.ChatRequest) (infer
 
 	return provider.Chat(ctx, request)
 }
+
+func (r *Router) SupportsModel(model string) bool {
+	_, ok := r.routes[model]
+	return ok
+}

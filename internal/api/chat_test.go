@@ -186,7 +186,16 @@ func TestChatRejectsUnsupportedModelBeforeProviderCall(t *testing.T) {
 	var providerCalls atomic.Int64
 	client, err := cohere.NewClient("test-api-key", &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 		providerCalls.Add(1)
-		return nil, errors.New("unexpected provider call")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"id":"response-id",
+				"finish_reason":"COMPLETE",
+				"message":{"role":"assistant","content":[{"type":"text","text":"ok"}]},
+				"usage":{"tokens":{"input_tokens":1,"output_tokens":1}}
+			}`)),
+		}, nil
 	})})
 	if err != nil {
 		t.Fatalf("create Cohere client: %v", err)
@@ -199,12 +208,13 @@ func TestChatRejectsUnsupportedModelBeforeProviderCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create concurrency limiter: %v", err)
 	}
-	tokenBucket, err := limit.NewTokenBucket(1_000, 1_000)
+	tokenBucket, err := limit.NewTokenBucket(9, 0.000001)
 	if err != nil {
 		t.Fatalf("create token bucket: %v", err)
 	}
 
-	response := sendChatRequest(t, api.NewHandler(router, concurrencyLimit, tokenBucket), `{
+	handler := api.NewHandler(router, concurrencyLimit, tokenBucket)
+	response := sendChatRequest(t, handler, `{
 		"model":"unknown-model",
 		"messages":[{"role":"user","content":"Hello"}]
 	}`)
@@ -215,6 +225,67 @@ func TestChatRejectsUnsupportedModelBeforeProviderCall(t *testing.T) {
 	assertJSONError(t, response, "model is not supported")
 	if got := providerCalls.Load(); got != 0 {
 		t.Errorf("provider calls = %d, want 0", got)
+	}
+
+	response = sendChatRequest(t, handler, `{
+		"model":"supported-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`)
+	if response.Code != http.StatusOK {
+		t.Fatalf("supported model status code = %d, want %d", response.Code, http.StatusOK)
+	}
+	if got := providerCalls.Load(); got != 1 {
+		t.Errorf("provider calls = %d, want 1", got)
+	}
+}
+
+func TestChatMapsOpenProviderCircuit(t *testing.T) {
+	t.Parallel()
+
+	var providerCalls atomic.Int64
+	client, err := cohere.NewClient("test-api-key", &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		providerCalls.Add(1)
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"message":"provider failed"}`)),
+		}, nil
+	})})
+	if err != nil {
+		t.Fatalf("create Cohere client: %v", err)
+	}
+	protectedProvider, err := routing.NewCircuitBreaker(client, 1, time.Minute, cohere.IsAvailabilityFailure)
+	if err != nil {
+		t.Fatalf("create circuit breaker: %v", err)
+	}
+	router, err := routing.New(map[string]routing.Provider{"example-model": protectedProvider})
+	if err != nil {
+		t.Fatalf("create router: %v", err)
+	}
+	concurrencyLimit, err := limit.NewConcurrency(1)
+	if err != nil {
+		t.Fatalf("create concurrency limiter: %v", err)
+	}
+	tokenBucket, err := limit.NewTokenBucket(100, 100)
+	if err != nil {
+		t.Fatalf("create token bucket: %v", err)
+	}
+	handler := api.NewHandler(router, concurrencyLimit, tokenBucket)
+	requestBody := `{
+		"model":"example-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`
+
+	if response := sendChatRequest(t, handler, requestBody); response.Code != http.StatusBadGateway {
+		t.Fatalf("first status code = %d, want %d", response.Code, http.StatusBadGateway)
+	}
+	response := sendChatRequest(t, handler, requestBody)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("open circuit status code = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	assertJSONError(t, response, "inference provider is temporarily unavailable")
+	if got := providerCalls.Load(); got != 1 {
+		t.Errorf("provider calls = %d, want 1", got)
 	}
 }
 
@@ -366,6 +437,10 @@ func newTestHandlerWithLimits(
 	if err != nil {
 		t.Fatalf("create Cohere client: %v", err)
 	}
+	router, err := routing.New(map[string]routing.Provider{"example-model": client})
+	if err != nil {
+		t.Fatalf("create model router: %v", err)
+	}
 
 	concurrencyLimit, err := limit.NewConcurrency(maxConcurrent)
 	if err != nil {
@@ -376,7 +451,7 @@ func newTestHandlerWithLimits(
 		t.Fatalf("create token bucket: %v", err)
 	}
 
-	return api.NewHandler(client, concurrencyLimit, tokenBucket)
+	return api.NewHandler(router, concurrencyLimit, tokenBucket)
 }
 
 func assertJSONError(t *testing.T, response *httptest.ResponseRecorder, want string) {

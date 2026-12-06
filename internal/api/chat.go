@@ -82,6 +82,10 @@ func chat(
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 		return
 	}
+	if !chatService.SupportsModel(request.Model) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "model is not supported"})
+		return
+	}
 
 	if err := tokenBucket.Take(estimatedChatTokens(request)); err != nil {
 		if errors.Is(err, limit.ErrLimitExceeded) {
@@ -164,6 +168,10 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 		return
 	}
 	if errors.Is(err, inference.ErrProviderUnavailable) {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
+		return
+	}
+	if errors.Is(err, routing.ErrCircuitOpen) {
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
 		return
 	}

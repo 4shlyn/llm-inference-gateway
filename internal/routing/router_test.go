@@ -52,6 +52,25 @@ func TestRouterRejectsUnknownModel(t *testing.T) {
 	}
 }
 
+func TestRouterReportsSupportedModels(t *testing.T) {
+	t.Parallel()
+
+	provider := providerFunc(func(context.Context, inference.ChatRequest) (inference.ChatResponse, error) {
+		return inference.ChatResponse{}, nil
+	})
+	router, err := New(map[string]Provider{"command-example": provider})
+	if err != nil {
+		t.Fatalf("create router: %v", err)
+	}
+
+	if !router.SupportsModel("command-example") {
+		t.Error("SupportsModel(command-example) = false, want true")
+	}
+	if router.SupportsModel("unknown") {
+		t.Error("SupportsModel(unknown) = true, want false")
+	}
+}
+
 func TestNewRouterValidatesRoutes(t *testing.T) {
 	t.Parallel()
 
