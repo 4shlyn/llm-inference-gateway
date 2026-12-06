@@ -10,15 +10,18 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
+	"github.com/4shlyn/llm-inference-gateway/internal/routing"
 )
 
 const defaultMaxConcurrentRequests = 8
+const defaultCohereModels = "command-a-03-2025"
 
 const (
 	defaultTokenBucketCapacity        = 10_000
@@ -39,6 +42,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
 	}
+	modelNames, err := configuredCohereModels()
+	if err != nil {
+		return err
+	}
+	routes := make(map[string]routing.Provider, len(modelNames))
+	for _, model := range modelNames {
+		routes[model] = cohereClient
+	}
+	modelRouter, err := routing.New(routes)
+	if err != nil {
+		return fmt.Errorf("configure model routes: %w", err)
+	}
 	maxConcurrentRequests, err := configuredMaxConcurrentRequests()
 	if err != nil {
 		return err
@@ -58,7 +73,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(cohereClient, concurrencyLimit, tokenBucket),
+		Handler:           api.NewHandler(modelRouter, concurrencyLimit, tokenBucket),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      50 * time.Second,
@@ -96,6 +111,29 @@ func run() error {
 	}
 
 	return nil
+}
+
+func configuredCohereModels() ([]string, error) {
+	value := os.Getenv("COHERE_MODELS")
+	if value == "" {
+		value = defaultCohereModels
+	}
+
+	models := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, field := range strings.Split(value, ",") {
+		model := strings.TrimSpace(field)
+		if model == "" {
+			return nil, errors.New("COHERE_MODELS must be a comma-separated list of model names")
+		}
+		if _, exists := seen[model]; exists {
+			return nil, fmt.Errorf("COHERE_MODELS contains duplicate model %q", model)
+		}
+		seen[model] = struct{}{}
+		models = append(models, model)
+	}
+
+	return models, nil
 }
 
 func configuredMaxConcurrentRequests() (int, error) {

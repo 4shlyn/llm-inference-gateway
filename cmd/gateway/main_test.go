@@ -2,6 +2,46 @@ package main
 
 import "testing"
 
+func TestConfiguredCohereModels(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    []string
+		wantErr bool
+	}{
+		{name: "default", want: []string{defaultCohereModels}},
+		{name: "one model", value: "command-example", want: []string{"command-example"}},
+		{name: "multiple models", value: "command-one, command-two", want: []string{"command-one", "command-two"}},
+		{name: "empty entry", value: "command-one,", wantErr: true},
+		{name: "duplicate", value: "command-one,command-one", wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("COHERE_MODELS", test.value)
+
+			got, err := configuredCohereModels()
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("configuredCohereModels error = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("configuredCohereModels: %v", err)
+			}
+			if len(got) != len(test.want) {
+				t.Fatalf("models = %v, want %v", got, test.want)
+			}
+			for i := range test.want {
+				if got[i] != test.want[i] {
+					t.Errorf("models[%d] = %q, want %q", i, got[i], test.want[i])
+				}
+			}
+		})
+	}
+}
+
 func TestConfiguredMaxConcurrentRequests(t *testing.T) {
 	tests := []struct {
 		name    string

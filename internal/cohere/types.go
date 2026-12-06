@@ -1,23 +1,13 @@
 package cohere
 
-type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type ChatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-}
-
-type ChatResponse struct {
+type chatResponse struct {
 	ID           string          `json:"id"`
 	FinishReason string          `json:"finish_reason"`
-	Message      ResponseMessage `json:"message"`
-	Usage        Usage           `json:"usage"`
+	Message      responseMessage `json:"message"`
+	Usage        usage           `json:"usage"`
 }
 
-type ResponseMessage struct {
+type responseMessage struct {
 	Role    string         `json:"role"`
 	Content []ContentBlock `json:"content"`
 }
@@ -27,7 +17,7 @@ type ContentBlock struct {
 	Text string `json:"text"`
 }
 
-type Usage struct {
+type usage struct {
 	BilledUnits TokenUsage `json:"billed_units"`
 	Tokens      TokenUsage `json:"tokens"`
 }

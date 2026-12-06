@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 )
 
 func TestClientChat(t *testing.T) {
@@ -30,9 +32,9 @@ func TestClientChat(t *testing.T) {
 		}
 
 		var request struct {
-			Model    string    `json:"model"`
-			Messages []Message `json:"messages"`
-			Stream   bool      `json:"stream"`
+			Model    string              `json:"model"`
+			Messages []inference.Message `json:"messages"`
+			Stream   bool                `json:"stream"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Errorf("decode request: %v", err)
@@ -64,9 +66,9 @@ func TestClientChat(t *testing.T) {
 		t.Fatalf("create client: %v", err)
 	}
 
-	response, err := client.Chat(context.Background(), ChatRequest{
+	response, err := client.Chat(context.Background(), inference.ChatRequest{
 		Model: "example-model",
-		Messages: []Message{
+		Messages: []inference.Message{
 			{Role: "user", Content: "Hello"},
 		},
 	})
@@ -77,11 +79,11 @@ func TestClientChat(t *testing.T) {
 	if response.ID != "response-id" {
 		t.Errorf("ID = %q, want %q", response.ID, "response-id")
 	}
-	if len(response.Message.Content) != 1 || response.Message.Content[0].Text != "Hi there" {
+	if response.Message.Content != "Hi there" {
 		t.Errorf("content = %#v, want one text block containing Hi there", response.Message.Content)
 	}
-	if response.Usage.Tokens.OutputTokens != 3 {
-		t.Errorf("output tokens = %d, want 3", response.Usage.Tokens.OutputTokens)
+	if response.Usage.OutputTokens != 3 {
+		t.Errorf("output tokens = %d, want 3", response.Usage.OutputTokens)
 	}
 }
 
@@ -99,7 +101,7 @@ func TestClientChatReturnsAPIError(t *testing.T) {
 		t.Fatalf("create client: %v", err)
 	}
 
-	_, err = client.Chat(context.Background(), ChatRequest{})
+	_, err = client.Chat(context.Background(), inference.ChatRequest{})
 	if err == nil {
 		t.Fatal("chat error = nil, want an error")
 	}
@@ -138,7 +140,7 @@ func TestClientChatPropagatesCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	requestDone := make(chan error, 1)
 	go func() {
-		_, err := client.Chat(ctx, ChatRequest{})
+		_, err := client.Chat(ctx, inference.ChatRequest{})
 		requestDone <- err
 	}()
 

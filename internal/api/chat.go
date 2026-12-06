@@ -10,8 +10,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
+	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
+	"github.com/4shlyn/llm-inference-gateway/internal/routing"
 )
 
 const maxChatRequestBytes = 1 << 20
@@ -45,7 +46,7 @@ type errorResponse struct {
 func chat(
 	w http.ResponseWriter,
 	r *http.Request,
-	cohereClient *cohere.Client,
+	chatService ChatService,
 	concurrencyLimit *limit.Concurrency,
 	tokenBucket *limit.TokenBucket,
 ) {
@@ -92,12 +93,12 @@ func chat(
 		return
 	}
 
-	cohereRequest := cohere.ChatRequest{
+	inferenceRequest := inference.ChatRequest{
 		Model:    request.Model,
-		Messages: make([]cohere.Message, len(request.Messages)),
+		Messages: make([]inference.Message, len(request.Messages)),
 	}
 	for i, message := range request.Messages {
-		cohereRequest.Messages[i] = cohere.Message{
+		inferenceRequest.Messages[i] = inference.Message{
 			Role:    message.Role,
 			Content: message.Content,
 		}
@@ -113,28 +114,22 @@ func chat(
 	}
 	defer concurrencyLimit.Release()
 
-	cohereResponse, err := cohereClient.Chat(r.Context(), cohereRequest)
+	inferenceResponse, err := chatService.Chat(r.Context(), inferenceRequest)
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
 	}
 
-	content, err := responseText(cohereResponse.Message.Content)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "inference provider returned an invalid response"})
-		return
-	}
-
 	writeJSON(w, http.StatusOK, ChatResponse{
-		ID:           cohereResponse.ID,
-		FinishReason: cohereResponse.FinishReason,
+		ID:           inferenceResponse.ID,
+		FinishReason: inferenceResponse.FinishReason,
 		Message: Message{
-			Role:    cohereResponse.Message.Role,
-			Content: content,
+			Role:    inferenceResponse.Message.Role,
+			Content: inferenceResponse.Message.Content,
 		},
 		Usage: TokenUsage{
-			InputTokens:  cohereResponse.Usage.Tokens.InputTokens,
-			OutputTokens: cohereResponse.Usage.Tokens.OutputTokens,
+			InputTokens:  inferenceResponse.Usage.InputTokens,
+			OutputTokens: inferenceResponse.Usage.OutputTokens,
 		},
 	})
 }
@@ -163,33 +158,20 @@ func (r ChatRequest) validate() error {
 	return nil
 }
 
-func responseText(blocks []cohere.ContentBlock) (string, error) {
-	var text strings.Builder
-	for _, block := range blocks {
-		if block.Type == "text" {
-			text.WriteString(block.Text)
-		}
-	}
-
-	if text.Len() == 0 {
-		return "", errors.New("response contains no text")
-	}
-
-	return text.String(), nil
-}
-
 func writeUpstreamError(w http.ResponseWriter, err error) {
+	if errors.Is(err, routing.ErrModelNotFound) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "model is not supported"})
+		return
+	}
+	if errors.Is(err, inference.ErrProviderUnavailable) {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
+		return
+	}
 	if errors.Is(err, context.Canceled) {
 		return
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "inference provider timed out"})
-		return
-	}
-
-	var apiError *cohere.APIError
-	if errors.As(err, &apiError) && apiError.StatusCode == http.StatusTooManyRequests {
-		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
 		return
 	}
 

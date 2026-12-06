@@ -15,6 +15,7 @@ import (
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
+	"github.com/4shlyn/llm-inference-gateway/internal/routing"
 )
 
 func TestChatAcceptsValidRequest(t *testing.T) {
@@ -177,6 +178,44 @@ func TestChatMapsProviderRateLimit(t *testing.T) {
 		t.Fatalf("status code = %d, want %d", response.Code, http.StatusServiceUnavailable)
 	}
 	assertJSONError(t, response, "inference provider is temporarily unavailable")
+}
+
+func TestChatRejectsUnsupportedModelBeforeProviderCall(t *testing.T) {
+	t.Parallel()
+
+	var providerCalls atomic.Int64
+	client, err := cohere.NewClient("test-api-key", &http.Client{Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		providerCalls.Add(1)
+		return nil, errors.New("unexpected provider call")
+	})})
+	if err != nil {
+		t.Fatalf("create Cohere client: %v", err)
+	}
+	router, err := routing.New(map[string]routing.Provider{"supported-model": client})
+	if err != nil {
+		t.Fatalf("create router: %v", err)
+	}
+	concurrencyLimit, err := limit.NewConcurrency(1)
+	if err != nil {
+		t.Fatalf("create concurrency limiter: %v", err)
+	}
+	tokenBucket, err := limit.NewTokenBucket(1_000, 1_000)
+	if err != nil {
+		t.Fatalf("create token bucket: %v", err)
+	}
+
+	response := sendChatRequest(t, api.NewHandler(router, concurrencyLimit, tokenBucket), `{
+		"model":"unknown-model",
+		"messages":[{"role":"user","content":"Hello"}]
+	}`)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status code = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	assertJSONError(t, response, "model is not supported")
+	if got := providerCalls.Load(); got != 0 {
+		t.Errorf("provider calls = %d, want 0", got)
+	}
 }
 
 func TestChatReturns429WhenTokenBudgetIsExhausted(t *testing.T) {

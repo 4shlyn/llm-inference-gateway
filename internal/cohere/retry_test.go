@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 )
 
 func TestClientChatRetriesTransientStatus(t *testing.T) {
@@ -30,7 +32,7 @@ func TestClientChatRetriesTransientStatus(t *testing.T) {
 	defer server.Close()
 
 	client := newRetryTestClient(t, server)
-	response, err := client.Chat(context.Background(), ChatRequest{})
+	response, err := client.Chat(context.Background(), inference.ChatRequest{})
 	if err != nil {
 		t.Fatalf("chat: %v", err)
 	}
@@ -63,7 +65,7 @@ func TestClientChatDoesNotRetryPermanentStatus(t *testing.T) {
 			defer server.Close()
 
 			client := newRetryTestClient(t, server)
-			if _, err := client.Chat(context.Background(), ChatRequest{}); err == nil {
+			if _, err := client.Chat(context.Background(), inference.ChatRequest{}); err == nil {
 				t.Fatal("chat error = nil, want an error")
 			}
 			if got := calls.Load(); got != 1 {
@@ -85,7 +87,7 @@ func TestClientChatStopsAfterMaximumAttempts(t *testing.T) {
 	defer server.Close()
 
 	client := newRetryTestClient(t, server)
-	_, err := client.Chat(context.Background(), ChatRequest{})
+	_, err := client.Chat(context.Background(), inference.ChatRequest{})
 	if err == nil {
 		t.Fatal("chat error = nil, want an error")
 	}
@@ -121,7 +123,7 @@ func TestClientChatCancelsDuringBackoff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	requestDone := make(chan error, 1)
 	go func() {
-		_, err := client.Chat(ctx, ChatRequest{})
+		_, err := client.Chat(ctx, inference.ChatRequest{})
 		requestDone <- err
 	}()
 

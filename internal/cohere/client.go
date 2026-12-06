@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 )
 
 const (
@@ -58,9 +60,9 @@ func newClient(apiKey, baseURL string, httpClient *http.Client) (*Client, error)
 	}, nil
 }
 
-func (c *Client) Chat(ctx context.Context, request ChatRequest) (ChatResponse, error) {
+func (c *Client) Chat(ctx context.Context, request inference.ChatRequest) (inference.ChatResponse, error) {
 	payload := struct {
-		ChatRequest
+		inference.ChatRequest
 		Stream bool `json:"stream"`
 	}{
 		ChatRequest: request,
@@ -69,7 +71,7 @@ func (c *Client) Chat(ctx context.Context, request ChatRequest) (ChatResponse, e
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("encode Cohere chat request: %w", err)
+		return inference.ChatResponse{}, fmt.Errorf("encode Cohere chat request: %w", err)
 	}
 
 	for attempt := 1; attempt <= c.retry.maxAttempts; attempt++ {
@@ -78,19 +80,22 @@ func (c *Client) Chat(ctx context.Context, request ChatRequest) (ChatResponse, e
 			return response, nil
 		}
 		if attempt == c.retry.maxAttempts || !isRetryable(err) {
-			return ChatResponse{}, err
+			if isRetryable(err) {
+				return inference.ChatResponse{}, errors.Join(inference.ErrProviderUnavailable, err)
+			}
+			return inference.ChatResponse{}, err
 		}
 
 		delay := c.retry.delay(attempt)
 		if err := c.retry.sleep(ctx, delay); err != nil {
-			return ChatResponse{}, fmt.Errorf("wait before retrying Cohere chat request: %w", err)
+			return inference.ChatResponse{}, fmt.Errorf("wait before retrying Cohere chat request: %w", err)
 		}
 	}
 
-	return ChatResponse{}, errors.New("Cohere chat retry loop completed without a result")
+	return inference.ChatResponse{}, errors.New("Cohere chat retry loop completed without a result")
 }
 
-func (c *Client) chatOnce(ctx context.Context, body []byte) (ChatResponse, error) {
+func (c *Client) chatOnce(ctx context.Context, body []byte) (inference.ChatResponse, error) {
 	httpRequest, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
@@ -98,7 +103,7 @@ func (c *Client) chatOnce(ctx context.Context, body []byte) (ChatResponse, error
 		bytes.NewReader(body),
 	)
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("create Cohere chat request: %w", err)
+		return inference.ChatResponse{}, fmt.Errorf("create Cohere chat request: %w", err)
 	}
 
 	httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -108,28 +113,59 @@ func (c *Client) chatOnce(ctx context.Context, body []byte) (ChatResponse, error
 
 	httpResponse, err := c.httpClient.Do(httpRequest)
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("send Cohere chat request: %w", err)
+		return inference.ChatResponse{}, fmt.Errorf("send Cohere chat request: %w", err)
 	}
 	defer httpResponse.Body.Close()
 
 	responseBody, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxResponseBytes+1))
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("read Cohere chat response: %w", err)
+		return inference.ChatResponse{}, fmt.Errorf("read Cohere chat response: %w", err)
 	}
 	if len(responseBody) > maxResponseBytes {
-		return ChatResponse{}, errors.New("Cohere chat response is too large")
+		return inference.ChatResponse{}, errors.New("Cohere chat response is too large")
 	}
 
 	if httpResponse.StatusCode < http.StatusOK || httpResponse.StatusCode >= http.StatusMultipleChoices {
-		return ChatResponse{}, decodeAPIError(httpResponse.StatusCode, responseBody)
+		return inference.ChatResponse{}, decodeAPIError(httpResponse.StatusCode, responseBody)
 	}
 
-	var response ChatResponse
+	var response chatResponse
 	if err := json.Unmarshal(responseBody, &response); err != nil {
-		return ChatResponse{}, fmt.Errorf("decode Cohere chat response: %w", err)
+		return inference.ChatResponse{}, fmt.Errorf("decode Cohere chat response: %w", err)
 	}
 
-	return response, nil
+	content, err := responseText(response.Message.Content)
+	if err != nil {
+		return inference.ChatResponse{}, err
+	}
+
+	return inference.ChatResponse{
+		ID:           response.ID,
+		FinishReason: response.FinishReason,
+		Message: inference.Message{
+			Role:    response.Message.Role,
+			Content: content,
+		},
+		Usage: inference.TokenUsage{
+			InputTokens:  response.Usage.Tokens.InputTokens,
+			OutputTokens: response.Usage.Tokens.OutputTokens,
+		},
+	}, nil
+}
+
+func responseText(blocks []ContentBlock) (string, error) {
+	var text strings.Builder
+	for _, block := range blocks {
+		if block.Type == "text" {
+			text.WriteString(block.Text)
+		}
+	}
+
+	if text.Len() == 0 {
+		return "", errors.New("Cohere chat response contains no text")
+	}
+
+	return text.String(), nil
 }
 
 func decodeAPIError(statusCode int, body []byte) error {
