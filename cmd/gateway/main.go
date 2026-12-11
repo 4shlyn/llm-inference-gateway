@@ -37,9 +37,9 @@ func main() {
 }
 
 func run() error {
-	upstreamHTTPClient := &http.Client{
-		Timeout: 45 * time.Second,
-	}
+	upstreamTransport := http.DefaultTransport.(*http.Transport).Clone()
+	upstreamTransport.ResponseHeaderTimeout = 45 * time.Second
+	upstreamHTTPClient := &http.Client{Transport: upstreamTransport}
 	cohereClient, err := cohere.NewClient(os.Getenv("COHERE_API_KEY"), upstreamHTTPClient)
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
@@ -91,8 +91,10 @@ func run() error {
 		Handler:           api.NewHandler(modelRouter, concurrencyLimit, tokenBucket),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      50 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Streaming responses can outlive a fixed server write timeout. The
+		// streaming handler instead applies a fresh deadline to every write.
+		WriteTimeout: 0,
+		IdleTimeout:  60 * time.Second,
 	}
 
 	serverErrors := make(chan error, 1)

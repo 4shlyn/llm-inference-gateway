@@ -10,20 +10,23 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 )
 
 const (
-	defaultBaseURL   = "https://api.cohere.com"
-	maxResponseBytes = 2 << 20
+	defaultBaseURL        = "https://api.cohere.com"
+	defaultRequestTimeout = 45 * time.Second
+	maxResponseBytes      = 2 << 20
 )
 
 type Client struct {
-	apiKey     string
-	baseURL    string
-	httpClient *http.Client
-	retry      retryPolicy
+	apiKey         string
+	baseURL        string
+	httpClient     *http.Client
+	retry          retryPolicy
+	requestTimeout time.Duration
 }
 
 type APIError struct {
@@ -53,14 +56,18 @@ func newClient(apiKey, baseURL string, httpClient *http.Client) (*Client, error)
 	}
 
 	return &Client{
-		apiKey:     strings.TrimSpace(apiKey),
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: httpClient,
-		retry:      defaultRetryPolicy(),
+		apiKey:         strings.TrimSpace(apiKey),
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		httpClient:     httpClient,
+		retry:          defaultRetryPolicy(),
+		requestTimeout: defaultRequestTimeout,
 	}, nil
 }
 
 func (c *Client) Chat(ctx context.Context, request inference.ChatRequest) (inference.ChatResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	defer cancel()
+
 	payload := struct {
 		inference.ChatRequest
 		Stream bool `json:"stream"`
@@ -185,7 +192,7 @@ func decodeAPIError(statusCode int, body []byte) error {
 // IsAvailabilityFailure reports whether an error indicates Cohere could not
 // serve inference, as opposed to rejecting a permanent client request.
 func IsAvailabilityFailure(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, inference.ErrStreamConsumer) {
 		return false
 	}
 

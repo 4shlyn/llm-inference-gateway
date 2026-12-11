@@ -75,6 +75,26 @@ func (b *CircuitBreaker) Chat(ctx context.Context, request inference.ChatRequest
 	return response, err
 }
 
+func (b *CircuitBreaker) StreamChat(
+	ctx context.Context,
+	request inference.ChatRequest,
+	handle inference.StreamHandler,
+) error {
+	streamingProvider, ok := b.provider.(StreamingProvider)
+	if !ok {
+		return ErrStreamingUnsupported
+	}
+
+	generation, err := b.beforeRequest()
+	if err != nil {
+		return err
+	}
+
+	err = streamingProvider.StreamChat(ctx, request, handle)
+	b.afterRequest(generation, err)
+	return err
+}
+
 func (b *CircuitBreaker) beforeRequest() (uint64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

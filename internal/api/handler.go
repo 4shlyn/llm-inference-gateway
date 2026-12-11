@@ -11,6 +11,7 @@ import (
 
 type ChatService interface {
 	Chat(context.Context, inference.ChatRequest) (inference.ChatResponse, error)
+	StreamChat(context.Context, inference.ChatRequest, inference.StreamHandler) error
 	SupportsModel(string) bool
 }
 
@@ -23,6 +24,9 @@ func NewHandler(
 	mux.HandleFunc("GET /healthz", health)
 	mux.HandleFunc("POST /v1/chat", func(w http.ResponseWriter, r *http.Request) {
 		chat(w, r, chatService, concurrencyLimit, tokenBucket)
+	})
+	mux.HandleFunc("POST /v1/chat/stream", func(w http.ResponseWriter, r *http.Request) {
+		streamChat(w, r, chatService, concurrencyLimit, tokenBucket)
 	})
 
 	return mux

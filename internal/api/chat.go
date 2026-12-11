@@ -50,62 +50,12 @@ func chat(
 	concurrencyLimit *limit.Concurrency,
 	tokenBucket *limit.TokenBucket,
 ) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeJSON(w, http.StatusUnsupportedMediaType, errorResponse{Error: "Content-Type must be application/json"})
+	request, ok := decodeChatRequest(w, r, chatService)
+	if !ok {
 		return
 	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxChatRequestBytes)
-
-	var request ChatRequest
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-
-	if err := decoder.Decode(&request); err != nil {
-		var maxBytesError *http.MaxBytesError
-		if errors.As(err, &maxBytesError) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "request body is too large"})
-			return
-		}
-
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain valid JSON"})
+	if !takeTokenBudget(w, request, tokenBucket) {
 		return
-	}
-
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain one JSON object"})
-		return
-	}
-
-	if err := request.validate(); err != nil {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
-		return
-	}
-	if !chatService.SupportsModel(request.Model) {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "model is not supported"})
-		return
-	}
-
-	if err := tokenBucket.Take(estimatedChatTokens(request)); err != nil {
-		if errors.Is(err, limit.ErrLimitExceeded) {
-			writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "token rate limit exceeded"})
-			return
-		}
-
-		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "rate limiter rejected request cost"})
-		return
-	}
-
-	inferenceRequest := inference.ChatRequest{
-		Model:    request.Model,
-		Messages: make([]inference.Message, len(request.Messages)),
-	}
-	for i, message := range request.Messages {
-		inferenceRequest.Messages[i] = inference.Message{
-			Role:    message.Role,
-			Content: message.Content,
-		}
 	}
 
 	if err := concurrencyLimit.Acquire(r.Context()); err != nil {
@@ -118,7 +68,7 @@ func chat(
 	}
 	defer concurrencyLimit.Release()
 
-	inferenceResponse, err := chatService.Chat(r.Context(), inferenceRequest)
+	inferenceResponse, err := chatService.Chat(r.Context(), request.toInference())
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -136,6 +86,74 @@ func chat(
 			OutputTokens: inferenceResponse.Usage.OutputTokens,
 		},
 	})
+}
+
+func decodeChatRequest(w http.ResponseWriter, r *http.Request, chatService ChatService) (ChatRequest, bool) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, errorResponse{Error: "Content-Type must be application/json"})
+		return ChatRequest{}, false
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxChatRequestBytes)
+
+	var request ChatRequest
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&request); err != nil {
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "request body is too large"})
+			return ChatRequest{}, false
+		}
+
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain valid JSON"})
+		return ChatRequest{}, false
+	}
+
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "request body must contain one JSON object"})
+		return ChatRequest{}, false
+	}
+
+	if err := request.validate(); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return ChatRequest{}, false
+	}
+	if !chatService.SupportsModel(request.Model) {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "model is not supported"})
+		return ChatRequest{}, false
+	}
+
+	return request, true
+}
+
+func takeTokenBudget(w http.ResponseWriter, request ChatRequest, tokenBucket *limit.TokenBucket) bool {
+	if err := tokenBucket.Take(estimatedChatTokens(request)); err != nil {
+		if errors.Is(err, limit.ErrLimitExceeded) {
+			writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "token rate limit exceeded"})
+			return false
+		}
+
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "rate limiter rejected request cost"})
+		return false
+	}
+	return true
+}
+
+func (r ChatRequest) toInference() inference.ChatRequest {
+	inferenceRequest := inference.ChatRequest{
+		Model:    r.Model,
+		Messages: make([]inference.Message, len(r.Messages)),
+	}
+	for i, message := range r.Messages {
+		inferenceRequest.Messages[i] = inference.Message{
+			Role:    message.Role,
+			Content: message.Content,
+		}
+	}
+	return inferenceRequest
 }
 
 func (r ChatRequest) validate() error {
@@ -173,6 +191,10 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, routing.ErrCircuitOpen) {
 		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference provider is temporarily unavailable"})
+		return
+	}
+	if errors.Is(err, routing.ErrStreamingUnsupported) {
+		writeJSON(w, http.StatusNotImplemented, errorResponse{Error: "inference provider does not support streaming"})
 		return
 	}
 	if errors.Is(err, context.Canceled) {

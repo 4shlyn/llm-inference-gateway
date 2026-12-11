@@ -139,6 +139,31 @@ func TestCircuitBreakerIgnoresNonAvailabilityErrors(t *testing.T) {
 	}
 }
 
+func TestCircuitBreakerProtectsStreamingProvider(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int64
+	provider := &streamingProviderStub{
+		providerFunc: func(context.Context, inference.ChatRequest) (inference.ChatResponse, error) {
+			return inference.ChatResponse{}, nil
+		},
+		stream: func(context.Context, inference.ChatRequest, inference.StreamHandler) error {
+			calls.Add(1)
+			return errUnavailable
+		},
+	}
+	breaker := newTestCircuitBreaker(t, provider, 1)
+
+	_ = breaker.StreamChat(context.Background(), inference.ChatRequest{}, func(inference.StreamEvent) error { return nil })
+	err := breaker.StreamChat(context.Background(), inference.ChatRequest{}, func(inference.StreamEvent) error { return nil })
+	if !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("error = %v, want ErrCircuitOpen", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("provider calls = %d, want 1", got)
+	}
+}
+
 func TestNewCircuitBreakerValidatesConfiguration(t *testing.T) {
 	t.Parallel()
 

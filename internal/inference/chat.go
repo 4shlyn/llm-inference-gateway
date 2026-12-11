@@ -4,7 +4,10 @@ package inference
 
 import "errors"
 
-var ErrProviderUnavailable = errors.New("inference provider is temporarily unavailable")
+var (
+	ErrProviderUnavailable = errors.New("inference provider is temporarily unavailable")
+	ErrStreamConsumer      = errors.New("stream consumer stopped")
+)
 
 type Message struct {
 	Role    string `json:"role"`
@@ -27,3 +30,21 @@ type TokenUsage struct {
 	InputTokens  int
 	OutputTokens int
 }
+
+type StreamEventType string
+
+const (
+	StreamEventMessageStart StreamEventType = "message-start"
+	StreamEventContentDelta StreamEventType = "content-delta"
+	StreamEventMessageEnd   StreamEventType = "message-end"
+)
+
+type StreamEvent struct {
+	Type         StreamEventType
+	ID           string
+	Text         string
+	FinishReason string
+	Usage        TokenUsage
+}
+
+type StreamHandler func(StreamEvent) error

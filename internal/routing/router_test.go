@@ -71,6 +71,55 @@ func TestRouterReportsSupportedModels(t *testing.T) {
 	}
 }
 
+func TestRouterStreamsFromSelectedProvider(t *testing.T) {
+	t.Parallel()
+
+	provider := &streamingProviderStub{
+		providerFunc: func(context.Context, inference.ChatRequest) (inference.ChatResponse, error) {
+			return inference.ChatResponse{}, nil
+		},
+		stream: func(_ context.Context, request inference.ChatRequest, handle inference.StreamHandler) error {
+			if request.Model != "command-example" {
+				t.Errorf("model = %q, want command-example", request.Model)
+			}
+			return handle(inference.StreamEvent{Type: inference.StreamEventContentDelta, Text: "hello"})
+		},
+	}
+	router, err := New(map[string]Provider{"command-example": provider})
+	if err != nil {
+		t.Fatalf("create router: %v", err)
+	}
+
+	var text string
+	err = router.StreamChat(context.Background(), inference.ChatRequest{Model: "command-example"}, func(event inference.StreamEvent) error {
+		text += event.Text
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream chat: %v", err)
+	}
+	if text != "hello" {
+		t.Errorf("streamed text = %q, want hello", text)
+	}
+}
+
+func TestRouterRejectsStreamingFromUnsupportedProvider(t *testing.T) {
+	t.Parallel()
+
+	provider := providerFunc(func(context.Context, inference.ChatRequest) (inference.ChatResponse, error) {
+		return inference.ChatResponse{}, nil
+	})
+	router, err := New(map[string]Provider{"command-example": provider})
+	if err != nil {
+		t.Fatalf("create router: %v", err)
+	}
+
+	err = router.StreamChat(context.Background(), inference.ChatRequest{Model: "command-example"}, func(inference.StreamEvent) error { return nil })
+	if !errors.Is(err, ErrStreamingUnsupported) {
+		t.Fatalf("error = %v, want ErrStreamingUnsupported", err)
+	}
+}
+
 func TestNewRouterValidatesRoutes(t *testing.T) {
 	t.Parallel()
 
@@ -100,4 +149,17 @@ type providerFunc func(context.Context, inference.ChatRequest) (inference.ChatRe
 
 func (f providerFunc) Chat(ctx context.Context, request inference.ChatRequest) (inference.ChatResponse, error) {
 	return f(ctx, request)
+}
+
+type streamingProviderStub struct {
+	providerFunc
+	stream func(context.Context, inference.ChatRequest, inference.StreamHandler) error
+}
+
+func (p *streamingProviderStub) StreamChat(
+	ctx context.Context,
+	request inference.ChatRequest,
+	handle inference.StreamHandler,
+) error {
+	return p.stream(ctx, request, handle)
 }
