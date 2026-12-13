@@ -25,7 +25,7 @@ func streamChat(
 	w http.ResponseWriter,
 	r *http.Request,
 	chatService ChatService,
-	concurrencyLimit *limit.Concurrency,
+	scheduler AdmissionScheduler,
 	tokenBucket *limit.TokenBucket,
 ) {
 	request, ok := decodeChatRequest(w, r, chatService)
@@ -41,14 +41,11 @@ func streamChat(
 	if !takeTokenBudget(w, request, tokenBucket) {
 		return
 	}
-	if err := concurrencyLimit.Acquire(r.Context()); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "request timed out waiting for inference capacity"})
+	release, ok := acquireInferenceCapacity(w, r, scheduler)
+	if !ok {
 		return
 	}
-	defer concurrencyLimit.Release()
+	defer release()
 
 	started := false
 	handle := func(event inference.StreamEvent) error {

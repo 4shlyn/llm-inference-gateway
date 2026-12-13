@@ -15,18 +15,22 @@ type ChatService interface {
 	SupportsModel(string) bool
 }
 
+type AdmissionScheduler interface {
+	Acquire(context.Context) (release func(), err error)
+}
+
 func NewHandler(
 	chatService ChatService,
-	concurrencyLimit *limit.Concurrency,
+	scheduler AdmissionScheduler,
 	tokenBucket *limit.TokenBucket,
 ) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", health)
 	mux.HandleFunc("POST /v1/chat", func(w http.ResponseWriter, r *http.Request) {
-		chat(w, r, chatService, concurrencyLimit, tokenBucket)
+		chat(w, r, chatService, scheduler, tokenBucket)
 	})
 	mux.HandleFunc("POST /v1/chat/stream", func(w http.ResponseWriter, r *http.Request) {
-		streamChat(w, r, chatService, concurrencyLimit, tokenBucket)
+		streamChat(w, r, chatService, scheduler, tokenBucket)
 	})
 
 	return mux

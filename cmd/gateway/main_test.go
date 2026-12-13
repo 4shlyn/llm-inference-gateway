@@ -122,6 +122,45 @@ func TestConfiguredMaxConcurrentRequests(t *testing.T) {
 	}
 }
 
+func TestConfiguredQueue(t *testing.T) {
+	tests := []struct {
+		name       string
+		queued     string
+		wait       string
+		wantQueued int
+		wantWait   time.Duration
+		wantErr    bool
+	}{
+		{name: "defaults", wantQueued: defaultMaxQueuedRequests, wantWait: defaultQueueWaitTimeout},
+		{name: "configured", queued: "12", wait: "750ms", wantQueued: 12, wantWait: 750 * time.Millisecond},
+		{name: "zero queue", queued: "0", wantQueued: 0, wantWait: defaultQueueWaitTimeout},
+		{name: "negative queue", queued: "-1", wantErr: true},
+		{name: "invalid wait", wait: "later", wantErr: true},
+		{name: "zero wait", wait: "0s", wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("MAX_QUEUED_REQUESTS", test.queued)
+			t.Setenv("QUEUE_WAIT_TIMEOUT", test.wait)
+
+			queued, wait, err := configuredQueue()
+			if test.wantErr {
+				if err == nil {
+					t.Fatal("configuredQueue error = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("configuredQueue: %v", err)
+			}
+			if queued != test.wantQueued || wait != test.wantWait {
+				t.Errorf("configuration = (%d, %s), want (%d, %s)", queued, wait, test.wantQueued, test.wantWait)
+			}
+		})
+	}
+}
+
 func TestConfiguredTokenBucket(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -13,6 +13,7 @@ import (
 	"github.com/4shlyn/llm-inference-gateway/internal/inference"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 	"github.com/4shlyn/llm-inference-gateway/internal/routing"
+	"github.com/4shlyn/llm-inference-gateway/internal/schedule"
 )
 
 const maxChatRequestBytes = 1 << 20
@@ -47,7 +48,7 @@ func chat(
 	w http.ResponseWriter,
 	r *http.Request,
 	chatService ChatService,
-	concurrencyLimit *limit.Concurrency,
+	scheduler AdmissionScheduler,
 	tokenBucket *limit.TokenBucket,
 ) {
 	request, ok := decodeChatRequest(w, r, chatService)
@@ -58,15 +59,11 @@ func chat(
 		return
 	}
 
-	if err := concurrencyLimit.Acquire(r.Context()); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-
-		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "request timed out waiting for inference capacity"})
+	release, ok := acquireInferenceCapacity(w, r, scheduler)
+	if !ok {
 		return
 	}
-	defer concurrencyLimit.Release()
+	defer release()
 
 	inferenceResponse, err := chatService.Chat(r.Context(), request.toInference())
 	if err != nil {
@@ -86,6 +83,32 @@ func chat(
 			OutputTokens: inferenceResponse.Usage.OutputTokens,
 		},
 	})
+}
+
+func acquireInferenceCapacity(
+	w http.ResponseWriter,
+	r *http.Request,
+	scheduler AdmissionScheduler,
+) (func(), bool) {
+	release, err := scheduler.Acquire(r.Context())
+	if err == nil {
+		return release, true
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil, false
+	}
+	if errors.Is(err, schedule.ErrQueueFull) {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "inference queue is full"})
+		return nil, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeJSON(w, http.StatusGatewayTimeout, errorResponse{Error: "request timed out waiting for inference capacity"})
+		return nil, false
+	}
+
+	writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "inference scheduler rejected request"})
+	return nil, false
 }
 
 func decodeChatRequest(w http.ResponseWriter, r *http.Request, chatService ChatService) (ChatRequest, bool) {

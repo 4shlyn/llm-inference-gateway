@@ -16,6 +16,7 @@ import (
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 	"github.com/4shlyn/llm-inference-gateway/internal/routing"
+	"github.com/4shlyn/llm-inference-gateway/internal/schedule"
 )
 
 func TestChatAcceptsValidRequest(t *testing.T) {
@@ -204,16 +205,16 @@ func TestChatRejectsUnsupportedModelBeforeProviderCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create router: %v", err)
 	}
-	concurrencyLimit, err := limit.NewConcurrency(1)
+	inferenceScheduler, err := schedule.New(1, 4, time.Second)
 	if err != nil {
-		t.Fatalf("create concurrency limiter: %v", err)
+		t.Fatalf("create inference scheduler: %v", err)
 	}
 	tokenBucket, err := limit.NewTokenBucket(9, 0.000001)
 	if err != nil {
 		t.Fatalf("create token bucket: %v", err)
 	}
 
-	handler := api.NewHandler(router, concurrencyLimit, tokenBucket)
+	handler := api.NewHandler(router, inferenceScheduler, tokenBucket)
 	response := sendChatRequest(t, handler, `{
 		"model":"unknown-model",
 		"messages":[{"role":"user","content":"Hello"}]
@@ -262,15 +263,15 @@ func TestChatMapsOpenProviderCircuit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create router: %v", err)
 	}
-	concurrencyLimit, err := limit.NewConcurrency(1)
+	inferenceScheduler, err := schedule.New(1, 4, time.Second)
 	if err != nil {
-		t.Fatalf("create concurrency limiter: %v", err)
+		t.Fatalf("create inference scheduler: %v", err)
 	}
 	tokenBucket, err := limit.NewTokenBucket(100, 100)
 	if err != nil {
 		t.Fatalf("create token bucket: %v", err)
 	}
-	handler := api.NewHandler(router, concurrencyLimit, tokenBucket)
+	handler := api.NewHandler(router, inferenceScheduler, tokenBucket)
 	requestBody := `{
 		"model":"example-model",
 		"messages":[{"role":"user","content":"Hello"}]
@@ -442,16 +443,16 @@ func newTestHandlerWithLimits(
 		t.Fatalf("create model router: %v", err)
 	}
 
-	concurrencyLimit, err := limit.NewConcurrency(maxConcurrent)
+	inferenceScheduler, err := schedule.New(maxConcurrent, 64, time.Second)
 	if err != nil {
-		t.Fatalf("create concurrency limiter: %v", err)
+		t.Fatalf("create inference scheduler: %v", err)
 	}
 	tokenBucket, err := limit.NewTokenBucket(tokenCapacity, tokenRefillPerSecond)
 	if err != nil {
 		t.Fatalf("create token bucket: %v", err)
 	}
 
-	return api.NewHandler(router, concurrencyLimit, tokenBucket)
+	return api.NewHandler(router, inferenceScheduler, tokenBucket)
 }
 
 func assertJSONError(t *testing.T, response *httptest.ResponseRecorder, want string) {

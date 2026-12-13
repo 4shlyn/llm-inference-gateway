@@ -18,6 +18,7 @@ import (
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
 	"github.com/4shlyn/llm-inference-gateway/internal/routing"
+	"github.com/4shlyn/llm-inference-gateway/internal/schedule"
 )
 
 const defaultMaxConcurrentRequests = 8
@@ -28,6 +29,8 @@ const (
 	defaultTokenBucketRefillPerSecond = 1_000.0
 	defaultCircuitBreakerThreshold    = 5
 	defaultCircuitBreakerOpenDuration = 30 * time.Second
+	defaultMaxQueuedRequests          = 64
+	defaultQueueWaitTimeout           = 5 * time.Second
 )
 
 func main() {
@@ -73,9 +76,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	concurrencyLimit, err := limit.NewConcurrency(maxConcurrentRequests)
+	maxQueuedRequests, queueWaitTimeout, err := configuredQueue()
 	if err != nil {
-		return fmt.Errorf("configure concurrency limit: %w", err)
+		return err
+	}
+	inferenceScheduler, err := schedule.New(maxConcurrentRequests, maxQueuedRequests, queueWaitTimeout)
+	if err != nil {
+		return fmt.Errorf("configure inference scheduler: %w", err)
 	}
 	tokenBucketCapacity, tokenBucketRefill, err := configuredTokenBucket()
 	if err != nil {
@@ -88,7 +95,7 @@ func run() error {
 
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(modelRouter, concurrencyLimit, tokenBucket),
+		Handler:           api.NewHandler(modelRouter, inferenceScheduler, tokenBucket),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		// Streaming responses can outlive a fixed server write timeout. The
@@ -187,6 +194,28 @@ func configuredMaxConcurrentRequests() (int, error) {
 	}
 
 	return max, nil
+}
+
+func configuredQueue() (int, time.Duration, error) {
+	maxQueued := defaultMaxQueuedRequests
+	if value := os.Getenv("MAX_QUEUED_REQUESTS"); value != "" {
+		configuredMaximum, err := strconv.Atoi(value)
+		if err != nil || configuredMaximum < 0 {
+			return 0, 0, errors.New("MAX_QUEUED_REQUESTS must be a non-negative integer")
+		}
+		maxQueued = configuredMaximum
+	}
+
+	waitTimeout := defaultQueueWaitTimeout
+	if value := os.Getenv("QUEUE_WAIT_TIMEOUT"); value != "" {
+		configuredTimeout, err := time.ParseDuration(value)
+		if err != nil || configuredTimeout <= 0 {
+			return 0, 0, errors.New("QUEUE_WAIT_TIMEOUT must be a positive Go duration")
+		}
+		waitTimeout = configuredTimeout
+	}
+
+	return maxQueued, waitTimeout, nil
 }
 
 func configuredTokenBucket() (int, float64, error) {
