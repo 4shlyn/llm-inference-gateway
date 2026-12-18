@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"os"
@@ -17,6 +17,7 @@ import (
 	"github.com/4shlyn/llm-inference-gateway/internal/api"
 	"github.com/4shlyn/llm-inference-gateway/internal/cohere"
 	"github.com/4shlyn/llm-inference-gateway/internal/limit"
+	"github.com/4shlyn/llm-inference-gateway/internal/observability"
 	"github.com/4shlyn/llm-inference-gateway/internal/routing"
 	"github.com/4shlyn/llm-inference-gateway/internal/schedule"
 )
@@ -34,12 +35,14 @@ const (
 )
 
 func main() {
-	if err := run(); err != nil {
-		log.Fatal(err)
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(logger); err != nil {
+		logger.Error("gateway stopped", "error", err)
+		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(logger *slog.Logger) error {
 	upstreamTransport := http.DefaultTransport.(*http.Transport).Clone()
 	upstreamTransport.ResponseHeaderTimeout = 45 * time.Second
 	upstreamHTTPClient := &http.Client{Transport: upstreamTransport}
@@ -93,9 +96,17 @@ func run() error {
 		return fmt.Errorf("configure token bucket: %w", err)
 	}
 
+	metrics := observability.NewHTTPMetrics()
+	rootMux := http.NewServeMux()
+	rootMux.Handle("GET /metrics", metrics.Handler())
+	rootMux.Handle("/", metrics.Middleware(
+		logger,
+		api.NewHandler(modelRouter, inferenceScheduler, tokenBucket),
+	))
+
 	server := &http.Server{
 		Addr:              address(),
-		Handler:           api.NewHandler(modelRouter, inferenceScheduler, tokenBucket),
+		Handler:           rootMux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		// Streaming responses can outlive a fixed server write timeout. The
@@ -106,7 +117,7 @@ func run() error {
 
 	serverErrors := make(chan error, 1)
 	go func() {
-		log.Printf("gateway listening on %s", server.Addr)
+		logger.Info("gateway listening", "address", server.Addr)
 		serverErrors <- server.ListenAndServe()
 	}()
 
@@ -124,7 +135,7 @@ func run() error {
 		}
 		return nil
 	case <-shutdownSignal.Done():
-		log.Print("shutting down gateway")
+		logger.Info("shutting down gateway")
 	}
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
