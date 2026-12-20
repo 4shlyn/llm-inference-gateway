@@ -42,10 +42,25 @@ func main() {
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(logger *slog.Logger) (runErr error) {
+	tracing, err := observability.NewTracing(context.Background())
+	if err != nil {
+		return fmt.Errorf("configure distributed tracing: %w", err)
+	}
+	defer func() {
+		shutdownContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tracing.Shutdown(shutdownContext); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("shut down distributed tracing: %w", err))
+		}
+	}()
+	if tracing.Enabled() {
+		logger.Info("distributed tracing enabled")
+	}
+
 	upstreamTransport := http.DefaultTransport.(*http.Transport).Clone()
 	upstreamTransport.ResponseHeaderTimeout = 45 * time.Second
-	upstreamHTTPClient := &http.Client{Transport: upstreamTransport}
+	upstreamHTTPClient := &http.Client{Transport: tracing.Transport(upstreamTransport)}
 	cohereClient, err := cohere.NewClient(os.Getenv("COHERE_API_KEY"), upstreamHTTPClient)
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
@@ -99,9 +114,11 @@ func run(logger *slog.Logger) error {
 	metrics := observability.NewHTTPMetrics()
 	rootMux := http.NewServeMux()
 	rootMux.Handle("GET /metrics", metrics.Handler())
-	rootMux.Handle("/", metrics.Middleware(
-		logger,
-		api.NewHandler(modelRouter, inferenceScheduler, tokenBucket),
+	rootMux.Handle("/", tracing.Handler(
+		metrics.Middleware(
+			logger,
+			api.NewHandler(modelRouter, inferenceScheduler, tokenBucket),
+		),
 	))
 
 	server := &http.Server{

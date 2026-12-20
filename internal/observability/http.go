@@ -12,6 +12,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const requestIDHeader = "X-Request-ID"
@@ -88,13 +89,21 @@ func (m *HTTPMetrics) Middleware(logger *slog.Logger, next http.Handler) http.Ha
 
 			m.requests.WithLabelValues(r.Method, route, statusLabel).Inc()
 			m.durations.WithLabelValues(r.Method, route, statusLabel).Observe(duration.Seconds())
-			logger.Info("http request completed",
+			logFields := []any{
 				"request_id", requestID,
 				"method", r.Method,
 				"route", route,
 				"status", status,
 				"duration_ms", duration.Milliseconds(),
-			)
+			}
+			spanContext := trace.SpanContextFromContext(r.Context())
+			if spanContext.IsValid() {
+				logFields = append(logFields,
+					"trace_id", spanContext.TraceID().String(),
+					"span_id", spanContext.SpanID().String(),
+				)
+			}
+			logger.InfoContext(r.Context(), "http request completed", logFields...)
 		}()
 
 		next.ServeHTTP(responseWriter, r)
