@@ -42,6 +42,12 @@ func NewClient(apiKey string, httpClient *http.Client) (*Client, error) {
 	return newClient(apiKey, defaultBaseURL, httpClient)
 }
 
+// NewClientWithBaseURL creates a Cohere client that sends requests to baseURL.
+// It is useful for local testing against a Cohere-compatible inference server.
+func NewClientWithBaseURL(apiKey, baseURL string, httpClient *http.Client) (*Client, error) {
+	return newClient(apiKey, baseURL, httpClient)
+}
+
 func newClient(apiKey, baseURL string, httpClient *http.Client) (*Client, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, errors.New("Cohere API key is required")

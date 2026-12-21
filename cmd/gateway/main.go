@@ -24,6 +24,7 @@ import (
 
 const defaultMaxConcurrentRequests = 8
 const defaultCohereModels = "command-a-03-2025"
+const defaultCohereBaseURL = "https://api.cohere.com"
 
 const (
 	defaultTokenBucketCapacity        = 10_000
@@ -61,7 +62,11 @@ func run(logger *slog.Logger) (runErr error) {
 	upstreamTransport := http.DefaultTransport.(*http.Transport).Clone()
 	upstreamTransport.ResponseHeaderTimeout = 45 * time.Second
 	upstreamHTTPClient := &http.Client{Transport: tracing.Transport(upstreamTransport)}
-	cohereClient, err := cohere.NewClient(os.Getenv("COHERE_API_KEY"), upstreamHTTPClient)
+	cohereClient, err := cohere.NewClientWithBaseURL(
+		os.Getenv("COHERE_API_KEY"),
+		configuredCohereBaseURL(),
+		upstreamHTTPClient,
+	)
 	if err != nil {
 		return fmt.Errorf("configure Cohere client: %w", err)
 	}
@@ -208,6 +213,13 @@ func configuredCohereModels() ([]string, error) {
 	}
 
 	return models, nil
+}
+
+func configuredCohereBaseURL() string {
+	if value := strings.TrimSpace(os.Getenv("COHERE_BASE_URL")); value != "" {
+		return value
+	}
+	return defaultCohereBaseURL
 }
 
 func configuredMaxConcurrentRequests() (int, error) {

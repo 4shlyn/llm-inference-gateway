@@ -87,6 +87,22 @@ func TestConfiguredCohereModels(t *testing.T) {
 	}
 }
 
+func TestConfiguredCohereBaseURL(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("COHERE_BASE_URL", "")
+		if got := configuredCohereBaseURL(); got != defaultCohereBaseURL {
+			t.Errorf("base URL = %q, want %q", got, defaultCohereBaseURL)
+		}
+	})
+
+	t.Run("configured", func(t *testing.T) {
+		t.Setenv("COHERE_BASE_URL", " http://localhost:9090 ")
+		if got := configuredCohereBaseURL(); got != "http://localhost:9090" {
+			t.Errorf("base URL = %q, want local mock URL", got)
+		}
+	})
+}
+
 func TestConfiguredMaxConcurrentRequests(t *testing.T) {
 	tests := []struct {
 		name    string
